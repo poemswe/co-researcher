@@ -48,6 +48,7 @@ DEFAULT_BACKOFF_BASE_SECS = 3.0
 DEFAULT_BACKOFF_MAX_SECS = 180.0
 DEFAULT_JITTER_SECS = 0.5
 _LOCK_PREFIX = os.path.join(tempfile.gettempdir(), "co-researcher-httpclient")
+_STALE_LOCK_SECS = 10.0
 _REFERER_TEMPLATE = (
     "https://github.com/poemswe/co-researcher/tree/main/skills/{skill}"
 )
@@ -114,7 +115,20 @@ class _RateLimiter:
         os.mkdir(self._lock_dir)
         return
       except FileExistsError:
+        self._break_if_stale()
         time.sleep(0.01)
+
+  def _break_if_stale(self):
+    try:
+      age = time.time() - os.stat(self._lock_dir).st_mtime
+    except OSError:
+      return
+    if age > _STALE_LOCK_SECS:
+      # Racy by design: another waiter may rmdir and re-mkdir between our stat
+      # and rmdir. Worst case is one momentary gap violation, and only after
+      # an orphaned lock.
+      with contextlib.suppress(OSError):
+        os.rmdir(self._lock_dir)
 
   def _release(self):
     with contextlib.suppress(OSError):
