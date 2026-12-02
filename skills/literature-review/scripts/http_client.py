@@ -49,6 +49,7 @@ DEFAULT_BACKOFF_MAX_SECS = 180.0
 DEFAULT_JITTER_SECS = 0.5
 _LOCK_PREFIX = os.path.join(tempfile.gettempdir(), "co-researcher-httpclient")
 _STALE_LOCK_SECS = 10.0
+_MAX_RESERVATION_AHEAD_SECS = 60.0
 _REFERER_TEMPLATE = (
     "https://github.com/poemswe/co-researcher/tree/main/skills/{skill}"
 )
@@ -142,7 +143,10 @@ class _RateLimiter:
         with open(self._state_path) as handle:
           raw = handle.read().strip()
           previous = float(raw) if raw else 0.0
-      reserved = max(time.monotonic(), previous + self._min_gap)
+      now = time.monotonic()
+      if previous > now + _MAX_RESERVATION_AHEAD_SECS:
+        previous = 0.0
+      reserved = max(now, previous + self._min_gap)
       with open(self._state_path, "w") as handle:
         handle.write(str(reserved))
     finally:

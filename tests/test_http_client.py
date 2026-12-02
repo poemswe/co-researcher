@@ -198,5 +198,32 @@ def test_acquire_waits_for_fresh_lock(monkeypatch, tmp_path):
   assert os.path.isdir(rl._lock_dir)
 
 
+def test_wait_ignores_state_from_before_reboot(monkeypatch, tmp_path):
+  rl = _limiter(monkeypatch, tmp_path)
+  pathlib.Path(rl._state_path).write_text(str(time.monotonic() + 86400))
+  slept = []
+  monkeypatch.setattr(http_client.time, "sleep", slept.append)
+  rl.wait()
+  assert all(s <= rl._min_gap for s in slept)
+
+
+def test_wait_keeps_queued_reservation(monkeypatch, tmp_path):
+  rl = _limiter(monkeypatch, tmp_path)
+  pathlib.Path(rl._state_path).write_text(str(time.monotonic() + 5))
+  slept = []
+  monkeypatch.setattr(http_client.time, "sleep", slept.append)
+  rl.wait()
+  assert slept and slept[0] > 5
+
+
+def test_wait_spaces_consecutive_calls(monkeypatch, tmp_path):
+  rl = _limiter(monkeypatch, tmp_path)
+  slept = []
+  monkeypatch.setattr(http_client.time, "sleep", slept.append)
+  rl.wait()
+  rl.wait()
+  assert slept and 0 < slept[-1] <= rl._min_gap
+
+
 if __name__ == "__main__":
   sys.exit(pytest.main([__file__, "-v"]))
