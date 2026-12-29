@@ -1258,9 +1258,19 @@ def _lumen(*texts, role="evidence"):
      "The drug did not lower pain at 30 days in the trial (Lumen, 2024).",
      _lumen("The drug did not reduce pain at 30 days in the trial",
             "The drug reduced pain at 90 days in the trial")),
-    ("pass",
+    ("critical:coverage_negation_conflict",
      f"{_AMBER}, while the ivory harbor study found a change in recall "
      "(Lumen, 2024).", _lumen(_AMBER, _IVORY)),
+    ("critical:coverage_negation_conflict",
+     f"{_AMBER}, while the river study found a benefit "
+     "(Lumen, 2024).", _lumen("The river trial found no benefit", _AMBER)),
+    ("pass",
+     f"{_AMBER}, while the ivory harbor study found a change in mood "
+     "(Lumen, 2024).", _lumen(_AMBER, _IVORY)),
+    ("pass",
+     f"{_AMBER}, while the ivory harbor study found a change in recall "
+     "(Lumen, 2024).", _lumen(_AMBER, _IVORY,
+                          "the ivory harbor trial found a change in recall")),
     ("pass",
      f"{_AMBER} and the ivory harbor trial found a change (Lumen, 2024).",
      _lumen(_AMBER, _IVORY)),
@@ -1424,6 +1434,32 @@ def test_negation_verdict_clean_claim_owns_its_window():
       "the drug had no effect on the pain at days",
       ["the drug had no effect on pain at days",
        "the drug had an effect on pain at days"]) is None
+
+
+@pytest.mark.parametrize(("sentence", "claim", "verdict"), [
+    ("the river study found no benefit", "the river trial found a benefit",
+     "critical"),
+    ("the river studies found a benefit", "the river trials found no benefit",
+     "critical"),
+    ("the river study found a benefit", "the ridge trial found no benefit",
+     None),
+    ("the river study found a benefit", "the river trial found no harm",
+     None),
+    ("the river study found a benefit and the delta trial found a benefit",
+     "the river trial found no benefit", None),
+    ("the study found an effect after 90 days",
+     "the trial found no effect after 30 days", None),
+    ("the study found an effect after 30 days",
+     "the trial found no effect after 30 days", "critical"),
+    ("the study found an improvement under placebo",
+     "the trial found no improvement over placebo", None),
+    ("the trial found an effect after pain",
+     "the trial found no effect on pain", None),
+    ("the trial found an effect on mood",
+     "a trial found no effect on mood", "critical"),
+])
+def test_negation_below_token_threshold(sentence, claim, verdict):
+  assert cc._negation_verdict(sentence, [claim], explained=True) == verdict
 
 
 def test_negation_verdict_explained_negation_is_aligned():
