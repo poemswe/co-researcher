@@ -358,9 +358,55 @@ def _corpus_records(workspace) -> list[dict]:
   return records
 
 
-def _record_for_paper_id(records: list[dict], paper_id: str) -> dict | None:
-  matches = [record for record in records
-             if sanitize_id(paper_id) in _record_ids(record)]
+class CorpusIndex:
+  """A validation-local view. Keep all rows for ambiguous sanitized IDs."""
+
+  def __init__(self, records: list[dict]):
+    self.records = records
+    self._rows: dict[str, list[int]] | None = None
+
+  def _positions(self) -> dict[str, list[int]]:
+    # A malformed ID must not interrupt adapters that never look one up.
+    if self._rows is None:
+      rows: dict[str, list[int]] = {}
+      for i, record in enumerate(self.records):
+        for identifier in _record_ids(record):
+          rows.setdefault(identifier, []).append(i)
+      self._rows = rows
+    return self._rows
+
+  def matches(self, paper_id: str) -> list[dict]:
+    rows = self._positions().get(sanitize_id(paper_id), ())
+    return [self.records[i] for i in rows]
+
+  def with_source_scopes(self, source_scopes: dict[str, str]) -> "CorpusIndex":
+    """Only fulltext changes, so the copy can use the same row positions."""
+    if not isinstance(source_scopes, dict) or not all(
+        isinstance(identifier, str) and scope in {"abstract", "fulltext"}
+        for identifier, scope in source_scopes.items()):
+      raise ValueError("source scopes must be exact abstract or fulltext values")
+    enriched = [dict(record) for record in self.records]
+    for record in enriched:
+      record.pop("fulltext", None)
+    positions = self._positions()
+    for identifier, scope in source_scopes.items():
+      marker = "abstract-only" if scope == "abstract" else "fulltext"
+      for i in positions.get(identifier, ()):
+        if enriched[i].setdefault("fulltext", marker) != marker:
+          raise ValueError("conflicting source scopes for trusted aliases")
+    scoped = CorpusIndex(enriched)
+    scoped._rows = positions
+    return scoped
+
+
+def _index_corpus(records: list[dict] | CorpusIndex) -> CorpusIndex:
+  return records if isinstance(records, CorpusIndex) else CorpusIndex(records)
+
+
+def _record_for_paper_id(
+    records: list[dict] | CorpusIndex, paper_id: str,
+) -> dict | None:
+  matches = _index_corpus(records).matches(paper_id)
   return matches[0] if matches else None
 
 
@@ -1227,9 +1273,12 @@ def _invalid_binding(entry: dict, reason_code: str) -> dict:
 
 
 def _validate_citation_bindings(
-    entries: list[dict], records: list[dict], references: list | None,
+    entries: list[dict], records: list[dict] | CorpusIndex,
+    references: list | None,
 ) -> list[dict | None]:
   """Bind every declared citation to passed trusted metadata."""
+  corpus = _index_corpus(records)
+  records = corpus.records
   numeric = _numeric_reference_map_from_items(references, records)
   results = []
   for index, entry in enumerate(entries):
@@ -1237,13 +1286,12 @@ def _validate_citation_bindings(
     if len(keys) != 1:
       results.append(_invalid_binding(entry, "citation_unparseable"))
       continue
-    paper_matches = [record for record in records
-                     if sanitize_id(entry["paper_id"]) in _record_ids(record)]
+    paper_matches = corpus.matches(entry["paper_id"])
     if len(paper_matches) > 1:
       results.append(_invalid_binding(entry, "paper_ambiguous")); continue
-    record = _record_for_paper_id(records, entry["paper_id"])
-    if record is None:
+    if not paper_matches:
       results.append(_invalid_binding(entry, "paper_not_in_corpus")); continue
+    record = paper_matches[0]
     trusted_role = record.get("role")
     declared_role = entry.get("role", "evidence")
     if trusted_role not in ("evidence", "background"):
@@ -1280,7 +1328,7 @@ def validate_citation_bindings(entries: list[dict], workspace,
     sys.exit(str(exc))
 
 
-def _source_scope(paper_id: str, records: list[dict]) -> str:
+def _source_scope(paper_id: str, records: CorpusIndex) -> str:
   record = _record_for_paper_id(records, paper_id)
   if record is None:
     raise ValueError("source scope requires a unique trusted corpus record")
@@ -1294,7 +1342,7 @@ def _source_scope(paper_id: str, records: list[dict]) -> str:
 
 
 def _check_entry_from_source_texts(
-    entry: dict, records: list[dict], source_texts: dict[str, str],
+    entry: dict, records: CorpusIndex, source_texts: dict[str, str],
 ) -> dict:
   paper_id = entry.get("paper_id") or ""
   raw = source_texts.get(sanitize_id(paper_id))
@@ -1307,57 +1355,44 @@ def corpus_with_source_scopes(
     records: list[dict], source_scopes: dict[str, str],
 ) -> list[dict]:
   """Copy corpus records with loader-observed source scope made explicit."""
-  if not isinstance(source_scopes, dict) or not all(
-      isinstance(identifier, str) and scope in {"abstract", "fulltext"}
-      for identifier, scope in source_scopes.items()):
-    raise ValueError("source scopes must be exact abstract or fulltext values")
-  observed_ids = set(source_scopes)
-  enriched = []
-  for record in records:
-    copied = dict(record)
-    copied.pop("fulltext", None)
-    matching = _record_ids(record) & observed_ids
-    if matching:
-      scopes = {source_scopes[identifier] for identifier in matching}
-      if len(scopes) != 1:
-        raise ValueError("conflicting source scopes for trusted aliases")
-      scope = next(iter(scopes))
-      copied["fulltext"] = (
-          "abstract-only" if scope == "abstract" else "fulltext")
-    enriched.append(copied)
-  return enriched
+  return CorpusIndex(records).with_source_scopes(source_scopes).records
 
 
 _REGISTRY_IDS = ("doi", "pmid", "pmcid", "arxiv")
 
 
-def _cited_records(entries: list[dict], corpus_records: list[dict]):
+def _cited_records(
+    entries: list[dict], corpus_records: list[dict] | CorpusIndex,
+):
+  corpus = _index_corpus(corpus_records)
   seen = set()
   for entry in entries:
     paper_id = entry.get("paper_id") if isinstance(entry, dict) else None
     if not isinstance(paper_id, str) or paper_id in seen:
       continue
     seen.add(paper_id)
-    record = _record_for_paper_id(corpus_records, paper_id)
+    record = _record_for_paper_id(corpus, paper_id)
     if record is not None:
       yield paper_id, record
 
 
 def unlisted_cited_papers(
-    entries: list[dict], corpus_records: list[dict], references: list,
+    entries: list[dict], corpus_records: list[dict] | CorpusIndex,
+    references: list,
 ) -> list[str]:
   """Paper ids whose corpus record no bibliography entry identifies."""
   if not isinstance(references, list):
     raise ValueError("references JSON must be an ordered array")
+  corpus = _index_corpus(corpus_records)
   listed_ids = {id(record) for item in references
-                if (record := _reference_record(item, corpus_records)[0])}
+                if (record := _reference_record(item, corpus.records)[0])}
   return [paper_id for paper_id, record in _cited_records(
-              entries, corpus_records)
+              entries, corpus)
           if id(record) not in listed_ids]
 
 
 def unregistered_cited_papers(
-    entries: list[dict], corpus_records: list[dict],
+    entries: list[dict], corpus_records: list[dict] | CorpusIndex,
 ) -> list[str]:
   """Paper ids whose corpus record carries no DOI, PMID, PMCID or arXiv id."""
   return [paper_id for paper_id, record in _cited_records(
@@ -1376,20 +1411,21 @@ def _unregistered_library_record(record: dict) -> bool:
 
 
 def library_unregistered_references(
-    references, corpus_records: list[dict], user_pdf_dirs: set[str],
+    references, corpus_records: list[dict] | CorpusIndex, user_pdf_dirs: set[str],
 ) -> set[int]:
   """Refs indexes whose title is exactly a library record no registry identifies."""
   if not isinstance(references, list) or not user_pdf_dirs:
     return set()
+  corpus = _index_corpus(corpus_records)
   candidates = {id(record) for directory in user_pdf_dirs
-                if (record := _record_for_paper_id(corpus_records, directory))
+                if (record := _record_for_paper_id(corpus, directory))
                 and _unregistered_library_record(record)}
   indexes = set()
   for index, item in enumerate(references if candidates else ()):
     cited = item.get("title") if isinstance(item, dict) else item
     if not isinstance(cited, str):
       continue
-    record, _ = _reference_record(item, corpus_records)
+    record, _ = _reference_record(item, corpus.records)
     if (record is not None and id(record) in candidates
         and _normalized_tokens(cited) == _normalized_tokens(
             record.get("title") or "")):
@@ -1405,7 +1441,8 @@ def doi_key(doi) -> str:
 
 
 def unconfirmed_doi_papers(
-    entries: list[dict], corpus_records: list[dict], confirmed: set[str],
+    entries: list[dict], corpus_records: list[dict] | CorpusIndex,
+    confirmed: set[str],
 ) -> list[tuple[str, str]]:
   """(paper id, DOI) for each cited record whose DOI is not in `confirmed`."""
   return [(paper_id, doi) for paper_id, record in _cited_records(
@@ -1415,23 +1452,24 @@ def unconfirmed_doi_papers(
 
 
 def check_claims_document(
-    entries: list[dict], corpus_records: list[dict],
+    entries: list[dict], corpus_records: list[dict] | CorpusIndex,
     source_texts: dict[str, str], synthesis: str | None, references: list | None,
 ) -> dict:
   """Validate claims using only explicitly supplied immutable values."""
   _validate_entries_value(entries)
-  if not isinstance(corpus_records, list) or not all(
-      isinstance(record, dict) for record in corpus_records):
+  corpus = _index_corpus(corpus_records)
+  if not isinstance(corpus.records, list) or not all(
+      isinstance(record, dict) for record in corpus.records):
     raise ValueError("corpus.json must be a JSON array of objects")
   if not isinstance(source_texts, dict) or not all(
       isinstance(key, str) and isinstance(value, str)
       for key, value in source_texts.items()):
     raise ValueError("source_texts must map paper identifiers to text")
   bindings = _validate_citation_bindings(
-      entries, corpus_records, references)
+      entries, corpus, references)
   results = [
       binding if binding is not None else _check_entry_from_source_texts(
-          entry, corpus_records, source_texts)
+          entry, corpus, source_texts)
       for entry, binding in zip(entries, bindings)
   ]
 
@@ -1493,7 +1531,7 @@ def main(argv=None) -> int:
     if loaded is not None:
       source_texts[safe_id] = loaded[0]
       source_scopes[safe_id] = loaded[1]
-  corpus_records = corpus_with_source_scopes(corpus_records, source_scopes)
+  corpus = CorpusIndex(corpus_records).with_source_scopes(source_scopes)
 
   synthesis = None
   if args.synthesis is not None:
@@ -1503,7 +1541,7 @@ def main(argv=None) -> int:
       sys.exit(f"Cannot read synthesis file {args.synthesis}: {err}")
   try:
     report = check_claims_document(
-        entries, corpus_records, source_texts, synthesis, references)
+        entries, corpus, source_texts, synthesis, references)
   except ValueError as exc:
     sys.exit(str(exc))
 
