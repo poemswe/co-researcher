@@ -851,6 +851,10 @@ def _polarity(text_norm: str) -> tuple[int, frozenset[str]]:
 
 
 _NEGATION_TOKENS = frozenset("no not never neither nor none without".split())
+_STUDY_LABELS = {
+    "trial": "study", "experiment": "study",
+    "trials": "studies", "experiments": "studies",
+}
 
 
 def _token_span(claim_tokens: list[str], sent_tokens: list[str]) -> set[int]:
@@ -876,6 +880,19 @@ def _claim_windows(claim_tokens: list[str], sent_tokens: list[str],
 
 def _negation_count(tokens: list[str]) -> int:
   return sum(token in _NEGATION_TOKENS for token in tokens)
+
+
+def _same_negation_context(claim: list[str], window: list[str]) -> bool:
+  """Allow articles and study labels to vary around a single reversal."""
+  def context(tokens):
+    return [_STUDY_LABELS.get(word, word) for word in tokens
+            if word not in {"a", "an", "the"} and word not in _NEGATION_TOKENS]
+
+  if abs(_negation_count(claim) - _negation_count(window)) != 1:
+    return False
+  anchors = context(claim)
+  return bool(anchors and anchors == context(window)
+              and _claim_text_matches(" ".join(claim), " ".join(window)))
 
 
 def _window_conflicts(claim_tokens: list[str], sent_tokens: list[str],
@@ -904,7 +921,13 @@ def _negation_verdict(sent_norm: str, claim_texts: list[str],
     taken = set().union(*owned[:index], *owned[index + 1:])
     ratio, windows = _claim_windows(claims[index], sent_tokens, taken)
     if ratio < _COVERAGE_MATCH_THRESHOLD:
-      return []
+      # A reversal plus a wording change can miss the token threshold.
+      # Check every tied window, and guard time points and doses because
+      # _cue_tokens discards numbers.
+      if (not all(_same_negation_context(claims[index], sent_tokens[lo:hi])
+                  for lo, hi in windows)
+          or _prose_numbers(claim_texts[index]) != _prose_numbers(sent_norm)):
+        return []
     return [(set(range(lo, hi)), *_window_conflicts(
         claims[index], sent_tokens, lo, hi)) for lo, hi in windows]
 
