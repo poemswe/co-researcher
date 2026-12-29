@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import cache
 import json
 import math
 from pathlib import PurePosixPath
@@ -534,10 +535,15 @@ def prisma_findings(
   ),)
 
 
-def artifact_findings(snapshot: WorkspaceSnapshot) -> tuple[Finding, ...]:
+def artifact_findings(
+    snapshot: WorkspaceSnapshot, *,
+    read_json: Callable[[str], object] | None = None,
+) -> tuple[Finding, ...]:
   """Report semantic issues and source scope using retained snapshot bytes."""
   if not isinstance(snapshot, WorkspaceSnapshot):
     raise ValueError("snapshot must be a WorkspaceSnapshot")
+  if read_json is None:
+    read_json = snapshot.read_json
   findings = []
   expectations = (
       ("protocol.md", "text"), ("corpus.json", "object_list"),
@@ -548,7 +554,7 @@ def artifact_findings(snapshot: WorkspaceSnapshot) -> tuple[Finding, ...]:
     malformed = False
     try:
       value = (snapshot.read_text(relative_path) if kind == "text"
-               else snapshot.read_json(relative_path))
+               else read_json(relative_path))
       if kind == "text":
         malformed = not value.strip()
       elif kind == "list":
@@ -600,7 +606,8 @@ def _snapshot_sources(snapshot: WorkspaceSnapshot) -> tuple[dict[str, str], dict
 
 
 def unlisted_citation_findings(
-    entries: list[dict], corpus: list[dict], references: list,
+    entries: list[dict], corpus: list[dict] | check_claims.CorpusIndex,
+    references: list,
 ) -> tuple[Finding, ...]:
   """Fail each cited paper that the bibliography never identifies."""
   return tuple(Finding(
@@ -625,7 +632,8 @@ def _confirmed_dois(report: dict | None) -> set[str] | None:
 
 
 def unregistered_source_findings(
-    entries: list[dict], corpus: list[dict], citation_report: dict | None = None,
+    entries: list[dict], corpus: list[dict] | check_claims.CorpusIndex,
+    citation_report: dict | None = None,
 ) -> tuple[Finding, ...]:
   """Warn on each cited paper that no scholarly registry identifies."""
   problems = [("cited source has no DOI, PMID, PMCID or arXiv id",
@@ -712,6 +720,16 @@ def validate_snapshot(
   """Execute all adapters in stable order and fail closed per adapter."""
   findings = []
 
+  # Only these read-only adapters share decoded values. Public snapshot
+  # reads and later validations must not inherit mutable dicts or lists.
+  @cache
+  def read_json(path: str):
+    return snapshot.read_json(path)
+
+  @cache
+  def corpus_index() -> check_claims.CorpusIndex:
+    return check_claims.CorpusIndex(read_json("corpus.json"))
+
   def run(name: str, artifact: str, operation: Callable[[], tuple]) -> None:
     try:
       result = operation()
@@ -722,27 +740,28 @@ def validate_snapshot(
     except Exception:
       findings.append(_incomplete(name, artifact))
 
-  run("artifact", "workspace", lambda: artifact_findings(snapshot))
+  run("artifact", "workspace",
+      lambda: artifact_findings(snapshot, read_json=read_json))
 
   def claims() -> tuple[Finding, ...]:
-    entries = snapshot.read_json("claims.json")
-    corpus = snapshot.read_json("corpus.json")
-    references = snapshot.read_json("refs.json")
+    entries = read_json("claims.json")
+    corpus = corpus_index()
+    references = read_json("refs.json")
     synthesis = snapshot.read_text("synthesis.md")
     source_texts, source_scopes = _snapshot_sources(snapshot)
-    corpus = check_claims.corpus_with_source_scopes(corpus, source_scopes)
+    corpus = corpus.with_source_scopes(source_scopes)
     report = check_claims.check_claims_document(
         entries, corpus, source_texts, synthesis, references)
     return claim_findings(report)
 
   run("claim", "claims.json", claims)
   def citations() -> tuple[Finding, ...]:
-    references = snapshot.read_json("refs.json")
+    references = read_json("refs.json")
     entries = verify_citations.normalize_citation_entries(references)
     library = set()
     if strict_bibliography and _has_not_found(citation_report):
       library = check_claims.library_unregistered_references(
-          references, snapshot.read_json("corpus.json"),
+          references, corpus_index(),
           _user_pdf_dirs(receipts))
     return citation_findings(
         citation_report, entries, require_report=strict_bibliography,
@@ -752,14 +771,12 @@ def validate_snapshot(
   if strict_bibliography:
     run("receipt", "papers", lambda: receipt_findings(snapshot, receipts or {}))
     run("citation", "refs.json", lambda: unlisted_citation_findings(
-        snapshot.read_json("claims.json"), snapshot.read_json("corpus.json"),
-        snapshot.read_json("refs.json")))
+        read_json("claims.json"), corpus_index(), read_json("refs.json")))
     run("provenance", "corpus.json", lambda: unregistered_source_findings(
-        snapshot.read_json("claims.json"), snapshot.read_json("corpus.json"),
-        citation_report))
+        read_json("claims.json"), corpus_index(), citation_report))
 
   def prisma() -> tuple[Finding, ...]:
-    records = snapshot.read_json("corpus.json")
+    records = read_json("corpus.json")
     return prisma_findings(prisma_counts.prisma_report(records), records)
 
   run("prisma", "corpus.json", prisma)

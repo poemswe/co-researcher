@@ -514,11 +514,54 @@ def test_validate_snapshot_uses_retained_bytes_not_mutated_paths(tmp_path):
   } for finding in findings)
 
 
+def test_strict_validation_reads_each_json_once_per_run(monkeypatch, tmp_path):
+  validators = _validators()
+  snapshot = _write_snapshot(tmp_path / "review", excluded=True)
+  report = _citation_report([], _EmptyResolver())
+  reads = []
+  aliases = []
+  read_json = type(snapshot).read_json
+  record_ids = validators.check_claims._record_ids
+
+  def count_json(self, path):
+    reads.append(path)
+    return read_json(self, path)
+
+  def count_ids(record):
+    aliases.append(record["key"])
+    return record_ids(record)
+
+  monkeypatch.setattr(type(snapshot), "read_json", count_json)
+  monkeypatch.setattr(validators.check_claims, "_record_ids", count_ids)
+  for _ in range(2):
+    findings = validators.validate_snapshot(
+        snapshot, citation_report=report, strict_bibliography=True)
+    assert not any(f.reason_code is ReasonCode.VALIDATOR_INCOMPLETE
+                   for f in findings)
+    assert any(f.context.get("reason") == "cited_paper_not_in_bibliography"
+               for f in findings)
+    assert sorted(reads) == ["claims.json", "corpus.json", "refs.json"]
+    assert sorted(aliases) == ["excluded-paper", "paper-one"]
+    reads.clear()
+    aliases.clear()
+
+
+def test_json_readers_cannot_mutate_later_validation_inputs(tmp_path):
+  snapshot = _write_snapshot(tmp_path / "review")
+  report = _citation_report([], _EmptyResolver())
+  validate = _validators().validate_snapshot
+  before = validate(snapshot, report, strict_bibliography=True)
+  snapshot.read_json("claims.json")[0]["paper_id"] = "missing"
+  snapshot.read_json("corpus.json")[0]["ids"].clear()
+  snapshot.read_json("refs.json").append("a new paper")
+  assert validate(snapshot, report, strict_bibliography=True) == before
+
+
 def test_validate_snapshot_catches_adapter_exception(monkeypatch, tmp_path):
   validators = _validators()
   snapshot = _write_snapshot(tmp_path / "review")
 
-  def boom(snapshot):
+  def boom(snapshot, *, read_json=None):
     raise RuntimeError("adapter failed")
 
   monkeypatch.setattr(validators, "artifact_findings", boom)
@@ -922,6 +965,23 @@ def test_not_found_outside_the_library_stays_critical():
   (finding,) = _validators().citation_findings(report, _LIBRARY_ENTRIES)
   assert finding.reason_code is ReasonCode.CITATION_IDENTITY_MISMATCH
   assert finding.severity is Severity.CRITICAL
+
+
+def test_broken_excluded_ids_do_not_hide_an_unresolved_reference(tmp_path):
+  root = tmp_path / "review"
+  refs = ["A Ministry Report"]
+  _write_snapshot(root, excluded=True, refs_override=refs)
+  path = root / "corpus.json"
+  records = json.loads(path.read_text(encoding="utf-8"))
+  records[-1]["ids"] = "malformed"
+  path.write_text(json.dumps(records), encoding="utf-8")
+  report = _citation_report(_LIBRARY_ENTRIES, _StaticResolver(**_NOT_FOUND))
+  findings = _validators().validate_snapshot(
+      load_workspace(root), report, strict_bibliography=True)
+  assert any(f.reason_code is ReasonCode.VALIDATOR_INCOMPLETE
+             and f.context.get("validator") == "claim" for f in findings)
+  assert any(f.reason_code is ReasonCode.CITATION_IDENTITY_MISMATCH
+             and f.context.get("status") == "not_found" for f in findings)
 
 
 def test_mismatched_library_source_is_never_downgraded():

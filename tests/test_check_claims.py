@@ -2198,6 +2198,20 @@ def test_author_year_citation_must_name_one_corpus_paper(
   assert (result or {}).get("reason_code") == reason
 
 
+def test_paper_lookup_preserves_alias_collisions_and_first_match():
+  first = {**_lumen("a/b", "Amber"), "ids": {"doi": "https://doi.org/a/b"}}
+  second = {**_lumen("a_b", "Ivory"), "ids": {}}
+  entry = {"claim": "x", "paper_id": "a/b", "citation": "Lumen, 2024"}
+  # Two matching identifiers on one record count as one match.
+  assert cc._validate_citation_bindings([entry], [first], None) == [None]
+  records = [first, second]
+  [result] = cc._validate_citation_bindings([entry], records, None)
+  assert result["reason_code"] == "paper_ambiguous"
+  assert cc._record_for_paper_id(records, "a_b") is first
+  assert cc.unregistered_cited_papers([entry], records) == []
+  assert cc.unregistered_cited_papers([entry], records[::-1]) == ["a/b"]
+
+
 def _library_record(**fields):
   record = {"key": "aministryreport", "ids": {"zotero": "I9"},
             "title": "A Ministry Report", "authors": ["Cy Reed"], "year": 2022,
